@@ -1,24 +1,28 @@
 import os
 import logging
 
+import requests
 import psycopg2
+
 from flask import Flask, request, jsonify
 
-from lockbox import get_secret
+from secret_cache import SecretCache
+from kms import encrypt, decrypt
 
 
 logging.basicConfig(level=logging.INFO)
 
 app = Flask(__name__)
 
-SECRET_ID = os.environ["SECRET_ID"]
-
-config = get_secret(SECRET_ID)
-
-logging.info("Database configuration loaded")
+secret_cache = SecretCache(
+    secret_id=os.environ["SECRET_ID"],
+    ttl=60
+)
 
 
 def get_connection():
+    config = secret_cache.get()
+
     return psycopg2.connect(
         host=config["DB_HOST"],
         port=config["DB_PORT"],
@@ -29,6 +33,24 @@ def get_connection():
     )
 
 
+@app.errorhandler(requests.RequestException)
+def cloud_api_error(error):
+    logging.error("Cloud API request failed")
+
+    return jsonify({
+        "error": "Cloud service unavailable"
+    }), 503
+
+
+@app.errorhandler(psycopg2.Error)
+def database_error(error):
+    logging.error("Database operation failed")
+
+    return jsonify({
+        "error": "Database unavailable"
+    }), 503
+
+
 @app.get("/health")
 def health():
     return jsonify({"status": "ok"})
@@ -36,43 +58,13 @@ def health():
 
 @app.get("/ready")
 def ready():
-    try:
-        with get_connection() as conn:
-            with conn.cursor() as cursor:
-                cursor.execute("SELECT 1")
-
-        conn.close()
-
-        return jsonify({"status": "ready"})
-
-    except psycopg2.Error:
-        return jsonify({
-            "status": "not ready"
-        }), 503
-
-
-@app.get("/notes")
-def get_notes():
     conn = get_connection()
 
     try:
         with conn.cursor() as cursor:
-            cursor.execute("""
-                SELECT id, content, created_at
-                FROM notes
-                ORDER BY id
-            """)
+            cursor.execute("SELECT 1")
 
-            rows = cursor.fetchall()
-
-        return jsonify([
-            {
-                "id": row[0],
-                "content": row[1],
-                "created_at": row[2].isoformat()
-            }
-            for row in rows
-        ])
+        return jsonify({"status": "ready"})
 
     finally:
         conn.close()
@@ -89,17 +81,24 @@ def create_note():
             "error": "content is required"
         }), 400
 
+    if len(content.encode("utf-8")) > 8192:
+        return jsonify({
+            "error": "note is too large"
+        }), 400
+
+    ciphertext = encrypt(content)
+
     conn = get_connection()
 
     try:
         with conn.cursor() as cursor:
             cursor.execute(
                 """
-                INSERT INTO notes (content)
+                INSERT INTO secure_notes (ciphertext)
                 VALUES (%s)
                 RETURNING id
                 """,
-                (content,)
+                (ciphertext,)
             )
 
             note_id = cursor.fetchone()[0]
@@ -108,11 +107,44 @@ def create_note():
 
         return jsonify({
             "id": note_id,
-            "content": content
+            "status": "created"
         }), 201
 
     finally:
         conn.close()
+
+
+@app.get("/notes/<int:note_id>")
+def get_note(note_id):
+    conn = get_connection()
+
+    try:
+        with conn.cursor() as cursor:
+            cursor.execute(
+                """
+                SELECT ciphertext
+                FROM secure_notes
+                WHERE id = %s
+                """,
+                (note_id,)
+            )
+
+            row = cursor.fetchone()
+
+    finally:
+        conn.close()
+
+    if row is None:
+        return jsonify({
+            "error": "Note not found"
+        }), 404
+
+    content = decrypt(row[0])
+
+    return jsonify({
+        "id": note_id,
+        "content": content
+    })
 
 
 if __name__ == "__main__":
